@@ -1195,6 +1195,55 @@ class TestToolExclusionWiring:
             _HARNESS_PROFILES.update(original)
 
 
+class TestOffloadWithoutReadFile:
+    """Large messages are only offloaded when the model can read the file back (issue 8268)."""
+
+    @staticmethod
+    def _first_model_call(excluded: frozenset[str]) -> tuple[str, list[str]]:
+        """Run an agent whose profile hides `excluded` and return the human text and tool names the model saw."""
+        original = dict(_HARNESS_PROFILES)
+        try:
+            register_harness_profile("offloadprov", HarnessProfile(excluded_tools=excluded))
+            fake_model = GenericFakeChatModel(messages=iter([AIMessage(content="ok")]))
+            with patch("deepagents.graph.resolve_model", return_value=fake_model):
+                agent = create_deep_agent(model="offloadprov:some-model")
+            agent.invoke({"messages": [{"role": "user", "content": "The quick brown fox. " * 15_000}]})
+        finally:
+            _HARNESS_PROFILES.clear()
+            _HARNESS_PROFILES.update(original)
+        call = fake_model.call_history[0]
+        human = next(m for m in call["messages"] if m.type == "human")
+        return human.content, [_tool_name(t) for t in call["tools"]]
+
+    def test_large_message_offloaded_when_read_file_visible(self) -> None:
+        content, tools = self._first_model_call(frozenset({"write_file"}))
+        assert "read_file" in tools
+        assert "/conversation_history/" in content
+
+    def test_large_message_kept_when_read_file_excluded(self) -> None:
+        content, tools = self._first_model_call(frozenset({"ls", "read_file", "write_file", "edit_file", "glob", "grep"}))
+        assert "read_file" not in tools
+        assert "/conversation_history/" not in content
+        assert len(content) == len("The quick brown fox. " * 15_000)
+
+    def test_tool_result_offload_off_when_read_file_excluded(self) -> None:
+        original = dict(_HARNESS_PROFILES)
+        try:
+            register_harness_profile("offloadprov", HarnessProfile(excluded_tools=frozenset({"read_file"})))
+            fake_model = GenericFakeChatModel(messages=iter([AIMessage(content="ok")]))
+            with (
+                patch("deepagents.graph.resolve_model", return_value=fake_model),
+                patch("deepagents.graph.create_agent") as mock_create,
+            ):
+                create_deep_agent(model="offloadprov:some-model")
+        finally:
+            _HARNESS_PROFILES.clear()
+            _HARNESS_PROFILES.update(original)
+        fs = next(m for m in mock_create.call_args.kwargs["middleware"] if isinstance(m, FilesystemMiddleware))
+        assert fs._tool_token_limit_before_evict is None
+        assert fs._human_message_token_limit_before_evict is None
+
+
 class _StubMW(AgentMiddleware[Any, Any, Any]):
     """Minimal real `AgentMiddleware` subclass so langchain's agent factory accepts it."""
 

@@ -7,7 +7,7 @@ subagent, and summarization middleware.
 
 import logging
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Annotated, Any, Required, cast
+from typing import TYPE_CHECKING, Annotated, Any, Required, TypedDict, cast
 
 from langchain.agents import AgentState, create_agent
 from langchain.agents.middleware import HumanInTheLoopMiddleware, InterruptOnConfig, ModelRefusalMiddleware
@@ -64,6 +64,7 @@ from deepagents.middleware.summarization import create_summarization_middleware
 from deepagents.middleware.unsupported_content import UnsupportedContentMiddleware
 from deepagents.profiles.harness.harness_profiles import (
     GeneralPurposeSubagentProfile,
+    HarnessProfile,
     _apply_profile_prompt,
     _harness_profile_for_model,
 )
@@ -206,6 +207,22 @@ def _merge_fs_interrupt_on(
     if user_interrupt_on:
         merged.update(user_interrupt_on)
     return merged
+
+
+class _OffloadLimits(TypedDict, total=False):
+    tool_token_limit_before_evict: None
+    human_message_token_limit_before_evict: None
+
+
+def _offload_limits(profile: HarnessProfile) -> _OffloadLimits:
+    """Turn off message offloading when the profile hides `read_file`.
+
+    Offloaded content is only recoverable through `read_file`, so offloading it
+    with no way to read it back would silently drop the rest of the message.
+    """
+    if "read_file" in profile.excluded_tools:
+        return {"tool_token_limit_before_evict": None, "human_message_token_limit_before_evict": None}
+    return {}
 
 
 def _passed_skills_sources(middleware: Sequence[AgentMiddleware[Any, Any, Any]]) -> list[str] | None:
@@ -800,6 +817,7 @@ def create_deep_agent(  # noqa: C901, PLR0912, PLR0915  # Complex graph assembly
                     backend=backend,
                     custom_tool_descriptions=_subagent_profile.tool_description_overrides,
                     permissions=subagent_permissions,
+                    **_offload_limits(_subagent_profile),
                 ),
                 create_summarization_middleware(subagent_model, backend),
                 PatchToolCallsMiddleware(),
@@ -902,6 +920,7 @@ def create_deep_agent(  # noqa: C901, PLR0912, PLR0915  # Complex graph assembly
                 backend=backend,
                 custom_tool_descriptions=_profile.tool_description_overrides,
                 permissions=permissions,
+                **_offload_limits(_profile),
             ),
             create_summarization_middleware(model, backend),
             PatchToolCallsMiddleware(),
@@ -968,6 +987,7 @@ def create_deep_agent(  # noqa: C901, PLR0912, PLR0915  # Complex graph assembly
             backend=backend,
             custom_tool_descriptions=_profile.tool_description_overrides,
             permissions=permissions,
+            **_offload_limits(_profile),
         ),
     ]
     sub_agent_middleware: SubAgentMiddleware | None = None
