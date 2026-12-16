@@ -827,6 +827,56 @@ class TestDeleteOffloadedHistory:
         assert not archive.exists()
         assert probe.call_count == 2
 
+    def test_removes_session_id_archives(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Compaction archives named by session ids are removed with legacy ones."""
+        monkeypatch.setattr(offload, "_offload_fallback_root", lambda: tmp_path)
+        archive_dir = tmp_path / "conversation_history"
+        archive_dir.mkdir()
+        legacy = archive_dir / "thread-1.md"
+        legacy.write_text("legacy history")
+        owned = [
+            archive_dir / "session_a.md",
+            archive_dir / "session_b.md",
+        ]
+        keep = archive_dir / "session_other.md"
+        for archive in [*owned, keep]:
+            archive.write_text("full transcript")
+
+        assert (
+            delete_offloaded_history("thread-1", ["session_a", "", "session_b"]) is True
+        )
+        assert not legacy.exists()
+        assert all(not archive.exists() for archive in owned)
+        assert keep.read_text() == "full transcript"
+        assert delete_offloaded_history("thread-1", ["session_a"]) is False
+
+    def test_rejects_session_id_path_traversal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A crafted session id cannot escape the archive directory."""
+        profile_root = tmp_path / ".deepagents"
+        monkeypatch.setattr(offload, "get_deepagents_home", lambda: profile_root)
+        archive_dir = profile_root / "conversation_history"
+        archive_dir.mkdir(parents=True)
+        relative_decoy = profile_root / "config.md"
+        relative_decoy.write_text("secret")
+        outside = tmp_path / "outside.md"
+        outside.write_text("secret")
+        nested = archive_dir / "sub" / "thread.md"
+        nested.parent.mkdir()
+        nested.write_text("secret")
+
+        assert delete_offloaded_history("thread-1", ["../config"]) is False
+        assert (
+            delete_offloaded_history("thread-1", [str(tmp_path / "outside")]) is False
+        )
+        assert delete_offloaded_history("thread-1", ["sub/thread"]) is False
+        assert relative_decoy.exists()
+        assert outside.exists()
+        assert nested.exists()
+
     def test_missing_archive_reports_nothing_removed(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

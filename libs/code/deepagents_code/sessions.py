@@ -2069,14 +2069,67 @@ async def rename_thread(
     return True
 
 
+async def _summarization_session_ids(
+    conn: aiosqlite.Connection, thread_id: str
+) -> list[str]:
+    """Read persisted summarization session ids from a thread's checkpoints.
+
+    Reads the latest checkpoint in each namespace so root and subagent
+    compaction archives are both covered. An unreadable table or undecodable
+    checkpoint is logged and skipped, leaving other namespaces intact.
+
+    Returns:
+        Distinct non-empty session ids found in the latest checkpoints.
+    """
+    try:
+        async with conn.execute(
+            "SELECT type, checkpoint FROM checkpoints AS c "
+            "WHERE c.thread_id = ? AND c.checkpoint_id = ("
+            "SELECT MAX(checkpoint_id) FROM checkpoints AS latest "
+            "WHERE latest.thread_id = c.thread_id "
+            "AND latest.checkpoint_ns = c.checkpoint_ns)",
+            (thread_id,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+    except sqlite3.Error:
+        logger.warning(
+            "Could not read checkpoint state to clean history for thread %s",
+            thread_id,
+            exc_info=True,
+        )
+        return []
+    serde = await _get_jsonplus_serializer()
+    session_ids: list[str] = []
+    for row_type, blob in rows:
+        try:
+            checkpoint = serde.loads_typed((row_type, blob))
+        except Exception:  # Any undecodable row is skipped
+            logger.warning(
+                "Skipping undecodable checkpoint while cleaning history for thread %s",
+                thread_id,
+                exc_info=True,
+            )
+            continue
+        values = (
+            checkpoint.get("channel_values") if isinstance(checkpoint, dict) else None
+        )
+        if not isinstance(values, dict):
+            continue
+        session_id = values.get("_summarization_session_id")
+        if isinstance(session_id, str) and session_id and session_id not in session_ids:
+            session_ids.append(session_id)
+    return session_ids
+
+
 async def delete_thread(thread_id: str) -> bool:
     """Delete thread checkpoints, side-question costs, and offloaded history.
 
     Removes the thread's checkpoint/write rows, then makes a best-effort attempt
-    to remove the per-thread compaction archive and handoff snapshots under
-    `~/.deepagents` (local mode) so deletion does not leave orphaned history
-    behind. History cleanup failures are logged, not raised, and do not affect
-    the return value, which reflects only whether checkpoint rows were removed.
+    to remove its compaction archives (including subagent namespaces) and
+    handoff snapshots under `~/.deepagents` (local mode) so deletion does not
+    leave orphaned history behind. History cleanup failures are logged, not
+    raised, and do not affect the return value, which reflects only whether
+    checkpoint rows were removed.
 
     Returns:
         True if thread checkpoints were deleted, False if not found.
@@ -2099,6 +2152,7 @@ async def delete_thread(thread_id: str) -> bool:
 
     async def remove() -> bool:
         deleted = False
+        session_ids: list[str] = []
         async with _connect() as conn:
             await delete_cost(conn, thread_id)
             for table in (
@@ -2112,6 +2166,7 @@ async def delete_thread(thread_id: str) -> bool:
                         (thread_id,),
                     )
             if await _table_exists(conn, "checkpoints"):
+                session_ids = await _summarization_session_ids(conn, thread_id)
                 cursor = await conn.execute(
                     "DELETE FROM checkpoints WHERE thread_id = ?", (thread_id,)
                 )
@@ -2131,7 +2186,7 @@ async def delete_thread(thread_id: str) -> bool:
 
         from deepagents_code.offload import delete_offloaded_history
 
-        delete_offloaded_history(thread_id)
+        delete_offloaded_history(thread_id, session_ids)
         return deleted
 
     try:

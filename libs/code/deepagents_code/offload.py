@@ -10,8 +10,12 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path, PurePath
+from typing import TYPE_CHECKING
 
 from deepagents_code._paths import get_deepagents_home
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 logger = logging.getLogger(__name__)
 
@@ -411,16 +415,18 @@ def _delete_handoff_archives(archive_dir: Path, thread_id: str) -> bool:
     return deleted
 
 
-def delete_offloaded_history(thread_id: str) -> bool:
-    """Remove a thread's compaction archive and handoff recovery snapshots.
+def delete_offloaded_history(thread_id: str, session_ids: Iterable[str] = ()) -> bool:
+    """Remove a thread's compaction archives and handoff recovery snapshots.
 
-    Deletes the per-thread markdown file written by the local-mode
-    `conversation_history` backend (`{root}/conversation_history/{thread_id}.md`),
-    resolving `root` with `_offload_fallback_root` so the persistent
-    `~/.deepagents` location and any temporary fallback are both covered.
-    Handoff snapshots encode their source thread's ownership in their filenames
-    and are removed with that source, including snapshots from failed handoffs.
-    A child summary's recovery link lasts only as long as its source archive.
+    Deletes the local-mode conversation-history archives under
+    `{root}/conversation_history/`: the current `session_<uuid4 hex>.md` files
+    named by the thread's persisted summarization session ids, plus any legacy
+    `{thread_id}.md` archive. `root` is resolved with `_offload_fallback_root`
+    so the persistent `~/.deepagents` location and any temporary fallback are
+    both covered. Handoff snapshots encode their source thread's ownership in
+    their filenames and are removed with that source, including snapshots from
+    failed handoffs. A child summary's recovery link lasts only as long as its
+    source archive.
 
     Best-effort: filesystem failures are logged and swallowed rather than
     raised, so a failed cleanup never blocks thread deletion. Resolving the
@@ -434,6 +440,9 @@ def delete_offloaded_history(thread_id: str) -> bool:
 
     Args:
         thread_id: Thread whose offloaded history should be removed.
+        session_ids: Summarization session ids persisted in the thread's
+            checkpoint namespaces, including subagent namespaces. Each names an
+            archive under `conversation_history`.
 
     Returns:
         `True` if at least one archive file was removed. `False` otherwise:
@@ -463,4 +472,15 @@ def delete_offloaded_history(thread_id: str) -> bool:
         )
         return False
     deleted = _delete_archive(archive_path)
+    for session_id in session_ids:
+        if not session_id:
+            continue
+        session_path = archive_dir / f"{session_id}.md"
+        if session_path.parent != archive_dir:
+            logger.warning(
+                "Refusing to delete offloaded history for suspicious session id %r",
+                session_id,
+            )
+            continue
+        deleted = _delete_archive(session_path) or deleted
     return _delete_handoff_archives(archive_dir, thread_id) or deleted

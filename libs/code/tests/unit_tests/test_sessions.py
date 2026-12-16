@@ -539,6 +539,132 @@ class TestThreadFunctions:
         # ...but its stranded archive is removed regardless.
         assert not archive.exists()
 
+    def test_delete_thread_removes_subagent_namespace_archive(
+        self, temp_db, monkeypatch, tmp_path
+    ):
+        """A subagent namespace's compaction archive is removed with the thread."""
+        from deepagents_code import offload
+
+        monkeypatch.setattr(
+            offload, "get_deepagents_home", lambda: tmp_path / ".deepagents"
+        )
+        monkeypatch.setattr(offload, "_UNIQUE_OFFLOAD_FALLBACK_ROOT", None)
+        archive_dir = tmp_path / ".deepagents" / "conversation_history"
+        archive_dir.mkdir(parents=True)
+        subagent_archive = archive_dir / "session_sub.md"
+        subagent_archive.write_text("subagent history")
+        keep = archive_dir / "session_other.md"
+        keep.write_text("other thread history")
+        serde = JsonPlusSerializer()
+        type_str, blob = serde.dumps_typed(
+            {"channel_values": {"_summarization_session_id": "session_sub"}}
+        )
+        conn = sqlite3.connect(str(temp_db))
+        conn.execute(
+            "INSERT INTO checkpoints "
+            "(thread_id, checkpoint_ns, checkpoint_id, type, checkpoint, metadata) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("thread1", "tools:subagent", "cp_sub", type_str, blob, json.dumps({})),
+        )
+        conn.commit()
+        conn.close()
+
+        with patch.object(sessions, "get_db_path", return_value=temp_db):
+            result = asyncio.run(sessions.delete_thread("thread1"))
+        assert result is True
+        assert not subagent_archive.exists()
+        assert keep.exists()
+
+    def test_delete_thread_skips_undecodable_checkpoint(
+        self, temp_db, monkeypatch, tmp_path
+    ):
+        """A malformed latest checkpoint does not block deletion or cleanup."""
+        from deepagents_code import offload
+
+        monkeypatch.setattr(
+            offload, "get_deepagents_home", lambda: tmp_path / ".deepagents"
+        )
+        monkeypatch.setattr(offload, "_UNIQUE_OFFLOAD_FALLBACK_ROOT", None)
+        archive_dir = tmp_path / ".deepagents" / "conversation_history"
+        archive_dir.mkdir(parents=True)
+        legacy = archive_dir / "thread1.md"
+        legacy.write_text("legacy history")
+        conn = sqlite3.connect(str(temp_db))
+        conn.execute(
+            "INSERT INTO checkpoints "
+            "(thread_id, checkpoint_ns, checkpoint_id, type, checkpoint, metadata) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("thread1", "", "zz_broken", "msgpack", b"not-msgpack", json.dumps({})),
+        )
+        conn.commit()
+        conn.close()
+
+        with patch.object(sessions, "get_db_path", return_value=temp_db):
+            result = asyncio.run(sessions.delete_thread("thread1"))
+        assert result is True
+        assert not legacy.exists()
+
+
+async def test_delete_thread_removes_compaction_archives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deleting a compacted thread removes its archive and leaves others alone."""
+    from deepagents.backends import FilesystemBackend
+    from deepagents.middleware.summarization import SummarizationMiddleware
+    from langchain.agents import create_agent
+    from langchain_core.language_models.fake_chat_models import FakeListChatModel
+
+    from deepagents_code import offload
+    from deepagents_code.thread_ownership import OWNER_KEY, ensure_owned
+
+    profile_root = tmp_path / ".deepagents"
+    db_path = tmp_path / "sessions.db"
+    monkeypatch.setattr(sessions, "get_db_path", lambda: db_path)
+    monkeypatch.setattr(offload, "get_deepagents_home", lambda: profile_root)
+    monkeypatch.setattr(offload, "_UNIQUE_OFFLOAD_FALLBACK_ROOT", None)
+
+    async def run_compacted_thread() -> str:
+        thread_id = sessions.generate_thread_id()
+        model = FakeListChatModel(responses=["ok"])
+        compaction = SummarizationMiddleware(
+            model,
+            backend=FilesystemBackend(root_dir=profile_root, virtual_mode=True),
+            trigger=("messages", 3),
+            keep=("messages", 1),
+        )
+        lease = ensure_owned(thread_id)
+        try:
+            async with sessions.get_checkpointer() as checkpointer:
+                agent = create_agent(
+                    model, middleware=[compaction], checkpointer=checkpointer
+                )
+                config: RunnableConfig = {
+                    "configurable": {
+                        "thread_id": thread_id,
+                        OWNER_KEY: lease.token,
+                    }
+                }
+                for text in (
+                    "The staging password is hunter2",
+                    "And one more question",
+                ):
+                    await agent.ainvoke(
+                        {"messages": [{"role": "user", "content": text}]}, config
+                    )
+        finally:
+            lease.release()
+        return thread_id
+
+    doomed = await run_compacted_thread()
+    kept = await run_compacted_thread()
+    archive_dir = profile_root / "conversation_history"
+    assert len(list(archive_dir.glob("session_*.md"))) == 2
+
+    assert await sessions.delete_thread(doomed) is True
+    assert len(list(archive_dir.glob("session_*.md"))) == 1
+    assert await sessions.delete_thread(kept) is True
+    assert not list(archive_dir.glob("session_*.md"))
+
 
 class TestFormatTimestamp:
     """Tests for format_timestamp helper."""
