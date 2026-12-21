@@ -2423,6 +2423,31 @@ class TestGrepPythonFallbackTimeout:
         assert partial_error is None
         assert results == {}
 
+    def test_grep_reports_oversized_single_file_in_fallback(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An explicitly targeted oversized file is an error, not a clean no-match.
+
+        Directory searches keep skipping oversized files silently, but a single
+        file named directly by the caller must not look fully searched.
+        """
+        target = tmp_path / "big.txt"
+        target.write_bytes(b"needle\n" + b"x" * (1024 * 1024))
+        be = FilesystemBackend(root_dir=str(tmp_path), virtual_mode=True, max_file_size_mb=1)
+        monkeypatch.setattr(be, "_ripgrep_search", lambda *_args, **_kwargs: (None, False))
+
+        result = be.grep("needle", path="/big.txt")
+        assert result.matches == []
+        assert result.error is not None
+        assert "/big.txt" in result.error
+        assert "max_file_size_bytes" in result.error
+
+        directory_result = be.grep("needle", path="/")
+        assert directory_result.matches == []
+        assert directory_result.error is None
+
     def test_python_search_non_virtual_mode_keys_on_absolute_path(self, tmp_path: Path) -> None:
         """In non-virtual mode the result key is the absolute filesystem path."""
         target = tmp_path / "f.txt"

@@ -1338,8 +1338,9 @@ class FilesystemBackend(BackendProtocol):
                 the wall-clock `timeout` elapsed or the `max_count` cap was
                 reached, leaving `results` valid but incomplete. `error` is
                 `None` on a clean walk, otherwise a human-readable message when
-                at least one file could not be opened or fully read, or the walk
-                aborted early.
+                at least one file could not be opened or fully read, an
+                explicitly targeted single file exceeds `max_file_size_bytes`,
+                or the walk aborted early.
         """
         deadline = time.monotonic() + timeout
         glob_matcher = compile_grep_include_glob(include_glob) if include_glob else None
@@ -1401,6 +1402,10 @@ class FilesystemBackend(BackendProtocol):
                     continue
                 try:
                     if fp.stat().st_size > self.max_file_size_bytes:
+                        # Directory walks skip oversized files silently, but an
+                        # explicitly targeted file must not look fully searched.
+                        if base_full != root:
+                            file_errors.append(f"- {self._display_path(fp)}: file exceeds max_file_size_bytes ({self.max_file_size_bytes})")
                         continue
                 except (OSError, RuntimeError):
                     continue
