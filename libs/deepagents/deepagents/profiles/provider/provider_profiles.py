@@ -127,6 +127,8 @@ class ProviderProfile:
     per-tenant `OPENROUTER_APP_TITLE_TENANT` env var and sets `app_title`
     from it. Every resolution runs both factories; the user's `app_title`
     replaces the built-in, while the built-in's `app_url` is preserved.
+    An override profile's static `init_kwargs` likewise win over the base
+    profile's factory output.
     """
 
     def __post_init__(self) -> None:
@@ -421,8 +423,10 @@ def _merge_provider_profiles(base: ProviderProfile, override: ProviderProfile) -
     when both are set. Exceptions from either propagate and halt the chain.
 
     `init_kwargs_factory` callables chain: both are invoked at resolution time
-    and their outputs merged with override winning per key. When only one
-    profile sets a field, the merged profile uses that side directly.
+    and their outputs merged with override winning per key. Precedence at
+    resolution is base `init_kwargs`, base factory, override `init_kwargs`,
+    override factory, caller kwargs. When the base profile has no factory, the
+    override factory (or `None`) is used directly.
 
     Args:
         base: Lower-priority profile, typically from the provider.
@@ -457,26 +461,31 @@ def _merge_provider_profiles(base: ProviderProfile, override: ProviderProfile) -
     else:
         pre_init = override.pre_init or base.pre_init
 
-    if base.init_kwargs_factory is not None and override.init_kwargs_factory is not None:
+    if base.init_kwargs_factory is None:
+        init_kwargs_factory: Callable[[], dict[str, Any]] | None = override.init_kwargs_factory
+    else:
         base_factory = base.init_kwargs_factory
+        override_static = dict(override.init_kwargs)
         override_factory = override.init_kwargs_factory
 
         def chained_factory() -> dict[str, Any]:
             try:
                 result = {**base_factory()}
             except Exception:
-                logger.exception("Base init_kwargs_factory in chained ProviderProfile raised; override factory will not run.")
+                logger.exception("Base init_kwargs_factory in chained ProviderProfile raised; override init_kwargs and factory will not run.")
                 raise
-            try:
-                result.update(override_factory())
-            except Exception:
-                logger.exception("Override init_kwargs_factory in chained ProviderProfile raised.")
-                raise
+            # Re-applied here because the base factory runs after the merged
+            # static kwargs and would otherwise clobber the override's values.
+            result.update(override_static)
+            if override_factory is not None:
+                try:
+                    result.update(override_factory())
+                except Exception:
+                    logger.exception("Override init_kwargs_factory in chained ProviderProfile raised.")
+                    raise
             return result
 
-        init_kwargs_factory: Callable[[], dict[str, Any]] | None = chained_factory
-    else:
-        init_kwargs_factory = override.init_kwargs_factory or base.init_kwargs_factory
+        init_kwargs_factory = chained_factory
 
     return ProviderProfile(
         init_kwargs={**base.init_kwargs, **override.init_kwargs},

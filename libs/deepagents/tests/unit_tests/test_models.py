@@ -788,6 +788,80 @@ class TestApplyProviderProfile:
             _PROVIDER_PROFILES.clear()
             _PROVIDER_PROFILES.update(original)
 
+    def test_override_init_kwargs_win_over_base_factory(self) -> None:
+        """Layered static `init_kwargs` sit above the base profile's factory output."""
+        original = dict(_PROVIDER_PROFILES)
+        try:
+            register_provider_profile(
+                "factbase",
+                ProviderProfile(
+                    init_kwargs={"base_only": "b"},
+                    init_kwargs_factory=lambda: {"shared": "factory", "factory_only": "f"},
+                ),
+            )
+            register_provider_profile(
+                "factbase",
+                ProviderProfile(
+                    init_kwargs={"shared": "override", "override_only": "o"},
+                    init_kwargs_factory=lambda: {"override_only": "override_factory", "extra": "e"},
+                ),
+            )
+            result = apply_provider_profile("factbase")
+            assert result == {
+                "base_only": "b",
+                "shared": "override",
+                "factory_only": "f",
+                "override_only": "override_factory",
+                "extra": "e",
+            }
+        finally:
+            _PROVIDER_PROFILES.clear()
+            _PROVIDER_PROFILES.update(original)
+
+    def test_override_init_kwargs_win_over_base_factory_without_override_factory(self) -> None:
+        """Static overrides win over the base factory when the override has no factory."""
+        original = dict(_PROVIDER_PROFILES)
+        try:
+            register_provider_profile(
+                "factbase2",
+                ProviderProfile(
+                    init_kwargs={"shared": "base", "base_only": "b"},
+                    init_kwargs_factory=lambda: {"shared": "factory", "factory_only": "f"},
+                ),
+            )
+            register_provider_profile(
+                "factbase2",
+                ProviderProfile(init_kwargs={"shared": "override"}),
+            )
+            result = apply_provider_profile("factbase2")
+            assert result == {"shared": "override", "base_only": "b", "factory_only": "f"}
+        finally:
+            _PROVIDER_PROFILES.clear()
+            _PROVIDER_PROFILES.update(original)
+
+    def test_openrouter_model_override_wins_over_built_in_defaults(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Static kwargs on an `openrouter:model` profile beat the built-in factory."""
+        monkeypatch.delenv("OPENROUTER_APP_URL", raising=False)
+        monkeypatch.delenv("OPENROUTER_APP_TITLE", raising=False)
+        original = dict(_PROVIDER_PROFILES)
+        try:
+            register_provider_profile(
+                "openrouter:anthropic/claude-sonnet-4",
+                ProviderProfile(
+                    init_kwargs={
+                        "app_title": "My Custom App",
+                        "openrouter_provider": {"only": ["anthropic"]},
+                    },
+                ),
+            )
+            result = apply_provider_profile("openrouter:anthropic/claude-sonnet-4", run_pre_init=False)
+            assert result["app_title"] == "My Custom App"
+            assert result["openrouter_provider"] == {"only": ["anthropic"]}
+            assert result["app_url"] == _OPENROUTER_APP_URL
+        finally:
+            _PROVIDER_PROFILES.clear()
+            _PROVIDER_PROFILES.update(original)
+
 
 class TestRegisterProviderProfileAdditive:
     """Tests for additive-merge semantics of `register_provider_profile`.
